@@ -1,10 +1,12 @@
 FROM python:3.11-slim
 
-# Instalamos las librerías del sistema que MediaPipe necesita en Linux (libGLESv2 y libGL)
+# Librerías gráficas y de procesamiento requeridas por MediaPipe en Linux
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
-    libglib2.0-0 \
+    libegl1 \
     libgles2 \
+    libglib2.0-0 \
+    libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
