@@ -37,7 +37,7 @@ COOLDOWN_SEGUNDOS = 1.5         # Pausa tras confirmar para evitar repeticiones 
 # Control de fluidez (evita acumulación de fotogramas en cola)
 ANCHO_PROCESO = 320
 ALTO_PROCESO = 240
-INTERVALO_STREAM = 0.22         # ~4.5 FPS estables en túnel de Colab
+INTERVALO_STREAM = 0.22         # ~4.5 FPS estables en servidor web
 INTERVALO_MINIMO_PROCESO = 0.16 # Descarta ráfagas de cuadros atrasados en cola
 
 # Puntos clave de MediaPipe (0: muñeca, 9: base del dedo corazón)
@@ -517,7 +517,7 @@ JS_SUPERPOSICION_MANO = """
 
 
 # ==============================================================================
-# 7. CONSTRUCCIÓN DE LA INTERFAZ WEB CON GRADIO (GOOGLE COLAB)
+# 7. CONSTRUCCIÓN DE LA INTERFAZ WEB CON GRADIO (DESPLIEGUE EN RENDER)
 # ==============================================================================
 def crear_camara():
     """Crea la cámara intentando desactivar el espejo nativo de Gradio.
@@ -625,5 +625,6 @@ with gr.Blocks(title="Tablero de Comunicación por Gestos - UTS") as demo:
     # Evento de análisis de datos
     btn_exportar.click(fn=generar_reporte_datos, outputs=[tabla_df, archivo_json])
 
-# Lanzamos en Google Colab (abre dentro de la celda y genera enlace público temporal)
-demo.launch(share=True, debug=True)
+# Configuración del servidor para Render (detecta el puerto asignado automáticamente)
+puerto = int(os.environ.get("PORT", 7860))
+demo.launch(server_name="0.0.0.0", server_port=puerto)
