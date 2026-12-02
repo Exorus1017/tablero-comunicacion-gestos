@@ -1,6 +1,7 @@
 import os
 import math
 import time
+import threading
 import urllib.request
 from collections import deque
 import cv2
@@ -25,10 +26,12 @@ if not os.path.exists(ARCHIVO_MODELO):
     urllib.request.urlretrieve(URL_MODELO, ARCHIVO_MODELO)
 
 # Parámetros ajustables (Generalización: sirven para cualquier persona y distancia)
-FRAMES_CONFIRMACION = 10      # Fotogramas seguidos sosteniendo el gesto para confirmar
+FRAMES_CONFIRMACION = 6       # Fotogramas seguidos sosteniendo el gesto para confirmar
 CONFIANZA_MINIMA = 0.55       # Confianza mínima aceptada de MediaPipe (0 a 1)
 UMBRAL_TAMANO_RELATIVO = 0.08 # Tamaño mínimo relativo de la mano respecto al encuadre
 COOLDOWN_SEGUNDOS = 1.5       # Pausa tras confirmar para evitar repeticiones accidentales
+ANCHO_PROCESO = 320           # Resolución ligera para fluidez en servidor gratuito
+ALTO_PROCESO = 240
 
 # Puntos clave de MediaPipe (0: muñeca, 9: base del dedo corazón)
 PUNTO_MUNECA = 0
@@ -72,10 +75,11 @@ historial_frases = []
 # Lista de diccionarios para exportar métricas numéricas a DataFrame y JSON (privacidad)
 metricas_sesion = []
 
-# Variables globales de estado de sesión
+# Variables globales de estado de sesión y candado anti-cola para evitar lag
 escala_calibrada = None
 ultimo_tiempo_confirmacion = 0.0
 gesto_activo_visual = None
+candado_frame = threading.Lock()
 
 # Inicializamos el reconocedor de gestos una sola vez para mantener fluidez en video
 base_options = python.BaseOptions(model_asset_path=ARCHIVO_MODELO)
@@ -90,6 +94,16 @@ reconocedor = vision.GestureRecognizer.create_from_options(opciones_gestos)
 # ==============================================================================
 # 3. FUNCIONES DE APOYO, CALIBRACIÓN Y RENDERIZADO DEL TABLERO
 # ==============================================================================
+def imagen_inicial_visor():
+    """Imagen guía que aparece en el visor antes de encender la cámara."""
+    lienzo = np.zeros((ALTO_PROCESO, ANCHO_PROCESO, 3), dtype=np.uint8)
+    lienzo[:] = (22, 34, 56)
+    cv2.putText(lienzo, "1. Enciende la camara arriba", (28, 108),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(lienzo, "2. Aqui veras tus 21 puntos", (32, 138),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 230, 140), 1, cv2.LINE_AA)
+    return lienzo
+
 def calcular_tamano_mano(landmarks):
     """Mide el tamaño normalizado de la palma entre la muñeca (0) y el nudillo medio (9)."""
     p0 = landmarks[PUNTO_MUNECA]
@@ -156,76 +170,89 @@ def registrar_seleccion(frase, origen, gesto="Manual", confianza=1.0, tamano_man
 # 4. FUNCIÓN PRINCIPAL DE PROCESAMIENTO DE VIDEO (FLUJO GRADIO)
 # ==============================================================================
 def procesar_fotograma(frame_rgb):
-    """Recibe cada fotograma RGB de la cámara en Gradio, detecta el gesto y actualiza el tablero."""
+    """Recibe cada fotograma RGB, dibuja los 21 puntos de la mano y actualiza el tablero."""
     global escala_calibrada, ultimo_tiempo_confirmacion, gesto_activo_visual
 
     if frame_rgb is None:
-        return None, generar_html_tablero(gesto_activo_visual, "Activa la cámara para iniciar")
+        return imagen_inicial_visor(), generar_html_tablero(gesto_activo_visual, "Activa la cámara para iniciar")
 
-    # Volteamos horizontalmente (modo espejo) para que sea intuitivo para el usuario
-    frame = cv2.flip(frame_rgb, 1)
-    alto, ancho, _ = frame.shape
+    # Evita que se acumulen fotogramas en cola si el servidor está ocupado
+    if not candado_frame.acquire(blocking=False):
+        return gr.skip(), gr.skip()
 
-    imagen_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame)
-    resultado = reconocedor.recognize(imagen_mp)
+    try:
+        # Redimensionamos y volteamos horizontalmente (modo espejo)
+        frame = cv2.resize(frame_rgb, (ANCHO_PROCESO, ALTO_PROCESO))
+        frame = cv2.flip(frame, 1)
+        alto, ancho, _ = frame.shape
 
-    mensaje = "Muestra tu mano frente a la cámara"
-    gesto_resaltado = gesto_activo_visual
+        imagen_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame)
+        resultado = reconocedor.recognize(imagen_mp)
 
-    if resultado.hand_landmarks:
-        mano = resultado.hand_landmarks[0]
-        pixeles = [(int(p.x * ancho), int(p.y * alto)) for p in mano]
+        mensaje = "Muestra tu mano frente a la cámara"
+        gesto_resaltado = gesto_activo_visual
 
-        # Dibujamos el esqueleto de la mano sobre el video de salida
-        for a, b in CONEXIONES_MANO:
-            cv2.line(frame, pixeles[a], pixeles[b], (0, 230, 140), 2)
-        for px, py in pixeles:
-            cv2.circle(frame, (px, py), 4, (255, 60, 60), -1)
+        if resultado.hand_landmarks:
+            mano = resultado.hand_landmarks[0]
+            pixeles = [(int(p.x * ancho), int(p.y * alto)) for p in mano]
 
-        tamano_mano = calcular_tamano_mano(mano)
+            # Dibujamos el esqueleto de 21 puntos sobre la mano en tiempo real
+            for a, b in CONEXIONES_MANO:
+                cv2.line(frame, pixeles[a], pixeles[b], (0, 230, 140), 2)
+            for px, py in pixeles:
+                cv2.circle(frame, (px, py), 3, (255, 60, 60), -1)
 
-        # Calibración automática al detectar una mano válida por primera vez
-        if escala_calibrada is None and tamano_mano >= UMBRAL_TAMANO_RELATIVO:
-            escala_calibrada = round(tamano_mano, 4)
+            tamano_mano = calcular_tamano_mano(mano)
 
-        if tamano_mano < UMBRAL_TAMANO_RELATIVO:
-            cola_confirmacion.clear()
-            mensaje = "Acerca un poco más tu mano a la cámara"
-        elif resultado.gestures:
-            gesto = resultado.gestures[0][0].category_name
-            confianza = resultado.gestures[0][0].score
+            # Calibración automática al detectar una mano válida por primera vez
+            if escala_calibrada is None and tamano_mano >= UMBRAL_TAMANO_RELATIVO:
+                escala_calibrada = round(tamano_mano, 4)
 
-            if gesto in tablero_frases and confianza >= CONFIANZA_MINIMA:
-                cola_confirmacion.append(gesto)
-                gesto_resaltado = gesto
-
-                # Contamos cuántos fotogramas seguidos coinciden al final de la cola
-                seguidos = 0
-                for g in reversed(cola_confirmacion):
-                    if g == gesto:
-                        seguidos += 1
-                    else:
-                        break
-
-                porcentaje = int((seguidos / FRAMES_CONFIRMACION) * 100)
-                ahora = time.time()
-
-                if seguidos == FRAMES_CONFIRMACION and (ahora - ultimo_tiempo_confirmacion) >= COOLDOWN_SEGUNDOS:
-                    frase_elegida = tablero_frases[gesto]
-                    registrar_seleccion(frase_elegida, "Gesto", gesto, confianza, tamano_mano)
-                    ultimo_tiempo_confirmacion = ahora
-                    gesto_activo_visual = gesto
-                    cola_confirmacion.clear()
-                    mensaje = f"¡Confirmado!: {frase_elegida} (Calibración: {escala_calibrada})"
-                else:
-                    mensaje = f"Sosteniendo '{tablero_frases[gesto]}': {porcentaje}%"
-            else:
+            if tamano_mano < UMBRAL_TAMANO_RELATIVO:
                 cola_confirmacion.clear()
-                mensaje = "Gesto no asignado. Usa: Mano abierta, Pulgar arriba/abajo o Victoria"
-    else:
-        cola_confirmacion.clear()
+                mensaje = "Acerca un poco más tu mano a la cámara"
+            elif resultado.gestures:
+                gesto = resultado.gestures[0][0].category_name
+                confianza = resultado.gestures[0][0].score
 
-    return frame, generar_html_tablero(gesto_resaltado, mensaje)
+                if gesto in tablero_frases and confianza >= CONFIANZA_MINIMA:
+                    cola_confirmacion.append(gesto)
+                    gesto_resaltado = gesto
+
+                    # Contamos cuántos fotogramas seguidos coinciden al final de la cola
+                    seguidos = 0
+                    for g in reversed(cola_confirmacion):
+                        if g == gesto:
+                            seguidos += 1
+                        else:
+                            break
+
+                    porcentaje = int((seguidos / FRAMES_CONFIRMACION) * 100)
+                    ahora = time.time()
+
+                    # Barra de progreso superior sobre el video
+                    ancho_barra = int((ancho - 20) * (porcentaje / 100))
+                    cv2.rectangle(frame, (10, 6), (ancho - 10, 18), (30, 41, 59), -1)
+                    cv2.rectangle(frame, (10, 6), (10 + ancho_barra, 18), (56, 189, 248), -1)
+
+                    if seguidos == FRAMES_CONFIRMACION and (ahora - ultimo_tiempo_confirmacion) >= COOLDOWN_SEGUNDOS:
+                        frase_elegida = tablero_frases[gesto]
+                        registrar_seleccion(frase_elegida, "Gesto", gesto, confianza, tamano_mano)
+                        ultimo_tiempo_confirmacion = ahora
+                        gesto_activo_visual = gesto
+                        cola_confirmacion.clear()
+                        mensaje = f"¡Confirmado!: {frase_elegida} (Calibración: {escala_calibrada})"
+                    else:
+                        mensaje = f"Sosteniendo '{tablero_frases[gesto]}': {porcentaje}%"
+                else:
+                    cola_confirmacion.clear()
+                    mensaje = "Gesto no asignado. Usa: Mano abierta, Pulgar arriba/abajo o Victoria"
+        else:
+            cola_confirmacion.clear()
+
+        return frame, generar_html_tablero(gesto_resaltado, mensaje)
+    finally:
+        candado_frame.release()
 
 # ==============================================================================
 # 5. ACCIONES DE SEGUNDA FORMA DE CONTROL, CUIDADOR Y EXPORTACIÓN
@@ -285,11 +312,23 @@ def generar_reporte_datos():
 # ==============================================================================
 with gr.Blocks(title="Tablero de Comunicación por Gestos - UTS") as demo:
     gr.Markdown("# Tablero de Comunicación por Gestos (Proyecto 9)")
-    gr.Markdown("Sostén un gesto frente a la cámara para confirmar la frase o usa los botones táctiles.")
+    gr.Markdown("Enciende la cámara y sostén un gesto frente a ella para confirmar la frase, o usa los botones táctiles.")
 
     with gr.Row():
         with gr.Column(scale=1):
-            camara_entrada = gr.Image(sources=["webcam"], streaming=True, label="Cámara del usuario")
+            # Entrada de cámara (captura) y salida separada (video procesado con los 21 puntos)
+            camara_entrada = gr.Image(
+                sources=["webcam"],
+                streaming=True,
+                label="1. Captura de cámara (Haz clic aquí para iniciar/detener)",
+                height=170
+            )
+            camara_salida = gr.Image(
+                value=imagen_inicial_visor(),
+                label="2. Video en vivo con esqueleto MediaPipe (21 puntos)",
+                format="jpeg",
+                interactive=False
+            )
             with gr.Row():
                 btn_deshacer = gr.Button("↩️ Deshacer última (Pop)")
                 btn_recalibrar = gr.Button("🎯 Recalibrar distancia")
@@ -317,12 +356,12 @@ with gr.Blocks(title="Tablero de Comunicación por Gestos - UTS") as demo:
         tabla_df = gr.Dataframe(label="Registro numérico de selecciones")
         archivo_json = gr.File(label="Descargar archivo JSON")
 
-    # Conexión de eventos en tiempo real
+    # Conexión de eventos en tiempo real: entrada -> procesamiento -> salida con 21 puntos
     camara_entrada.stream(
         fn=procesar_fotograma,
         inputs=camara_entrada,
-        outputs=[camara_entrada, tablero_visual],
-        time_limit=120
+        outputs=[camara_salida, tablero_visual],
+        stream_every=0.15
     )
 
     # Eventos de botones táctiles (segunda forma de control)
