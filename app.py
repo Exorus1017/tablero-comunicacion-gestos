@@ -1,4 +1,5 @@
 import os
+import json
 import math
 import time
 import threading
@@ -21,7 +22,7 @@ URL_MODELO = (
 )
 ARCHIVO_MODELO = "gesture_recognizer.task"
 
-# Si el modelo no existe aún en la carpeta actual, lo descarga automáticamente
+# Si el modelo no existe aún en el servidor, lo descarga automáticamente
 if not os.path.exists(ARCHIVO_MODELO):
     urllib.request.urlretrieve(URL_MODELO, ARCHIVO_MODELO)
 
@@ -30,7 +31,7 @@ FRAMES_CONFIRMACION = 6       # Fotogramas seguidos sosteniendo el gesto para co
 CONFIANZA_MINIMA = 0.55       # Confianza mínima aceptada de MediaPipe (0 a 1)
 UMBRAL_TAMANO_RELATIVO = 0.08 # Tamaño mínimo relativo de la mano respecto al encuadre
 COOLDOWN_SEGUNDOS = 1.5       # Pausa tras confirmar para evitar repeticiones accidentales
-ANCHO_PROCESO = 320           # Resolución ligera para fluidez en servidor gratuito
+ANCHO_PROCESO = 320           # Resolución ligera para respuesta instantánea en Render
 ALTO_PROCESO = 240
 
 # Puntos clave de MediaPipe (0: muñeca, 9: base del dedo corazón)
@@ -75,13 +76,13 @@ historial_frases = []
 # Lista de diccionarios para exportar métricas numéricas a DataFrame y JSON (privacidad)
 metricas_sesion = []
 
-# Variables globales de estado de sesión y candado anti-cola para evitar lag
+# Variables de estado de sesión y candado anti-cola para evitar retrasos
 escala_calibrada = None
 ultimo_tiempo_confirmacion = 0.0
 gesto_activo_visual = None
 candado_frame = threading.Lock()
 
-# Inicializamos el reconocedor de gestos una sola vez para mantener fluidez en video
+# Inicialización única del reconocedor de gestos de MediaPipe
 base_options = python.BaseOptions(model_asset_path=ARCHIVO_MODELO)
 opciones_gestos = vision.GestureRecognizerOptions(
     base_options=base_options,
@@ -94,59 +95,73 @@ reconocedor = vision.GestureRecognizer.create_from_options(opciones_gestos)
 # ==============================================================================
 # 3. FUNCIONES DE APOYO, CALIBRACIÓN Y RENDERIZADO DEL TABLERO
 # ==============================================================================
-def imagen_inicial_visor():
-    """Imagen guía que aparece en el visor antes de encender la cámara."""
-    lienzo = np.zeros((ALTO_PROCESO, ANCHO_PROCESO, 3), dtype=np.uint8)
-    lienzo[:] = (22, 34, 56)
-    cv2.putText(lienzo, "1. Enciende la camara arriba", (28, 108),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(lienzo, "2. Aqui veras tus 21 puntos", (32, 138),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 230, 140), 1, cv2.LINE_AA)
-    return lienzo
-
 def calcular_tamano_mano(landmarks):
     """Mide el tamaño normalizado de la palma entre la muñeca (0) y el nudillo medio (9)."""
     p0 = landmarks[PUNTO_MUNECA]
     p9 = landmarks[PUNTO_BASE_MEDIO]
     return math.hypot(p9.x - p0.x, p9.y - p0.y)
 
-def generar_html_tablero(gesto_resaltado=None, mensaje_estado="Muestra un gesto para comenzar"):
-    """Construye el tablero visual de 4 tarjetas y la barra gigante de frase confirmada."""
+def generar_html_tablero(gesto_cargando=None, progreso=0, gesto_resaltado=None,
+                         mensaje_estado="Haz clic en la cámara para activar y muestra un gesto",
+                         puntos_espejo=None):
+    """
+    Construye el tablero de 4 tarjetas y embebe las coordenadas normalizadas de los 21 puntos
+    para que el navegador dibuje el esqueleto directamente sobre el video de la cámara.
+    """
     ultima_frase = historial_frases[-1] if historial_frases else "Esperando selección..."
     tarjetas_html = ""
 
     for clave_gesto, frase in tablero_frases.items():
         icono, nombre_gesto = INFO_GESTOS[clave_gesto]
-        activo = (clave_gesto == gesto_resaltado)
-        borde = "3px solid #f5b041" if activo else "2px solid #2c3e50"
-        fondo = "#243447" if activo else "#162238"
-        sombra = "0 0 18px rgba(245, 176, 65, 0.65)" if activo else "none"
+        cargando = (clave_gesto == gesto_cargando and progreso > 0)
+        confirmado = (clave_gesto == gesto_resaltado)
+
+        if confirmado:
+            borde = "3px solid #f5b041"
+            fondo = "#243447"
+            sombra = "0 0 18px rgba(245, 176, 65, 0.7)"
+        elif cargando:
+            borde = "3px solid #38bdf8"
+            fondo = "#1e334d"
+            sombra = "0 0 14px rgba(56, 189, 248, 0.55)"
+        else:
+            borde = "2px solid #2c3e50"
+            fondo = "#162238"
+            sombra = "none"
+
+        ancho_barra = progreso if cargando else (100 if confirmado else 0)
+        color_barra = "#f5b041" if confirmado else "#38bdf8"
 
         tarjetas_html += f"""
         <div style="background:{fondo}; border:{borde}; box-shadow:{sombra};
-                    border-radius:14px; padding:16px; text-align:center; color:white;">
-            <div style="font-size:36px; margin-bottom:6px;">{icono}</div>
-            <div style="font-size:22px; font-weight:bold;">{frase}</div>
-            <div style="font-size:12px; color:#95a5a6; margin-top:4px;">Gesto: {nombre_gesto}</div>
+                    border-radius:14px; padding:14px; text-align:center; color:white;">
+            <div style="font-size:32px; margin-bottom:4px;">{icono}</div>
+            <div style="font-size:21px; font-weight:bold;">{frase}</div>
+            <div style="font-size:12px; color:#95a5a6; margin-top:3px;">Gesto: {nombre_gesto}</div>
+            <div style="background:#0d1525; height:6px; border-radius:4px; margin-top:8px; overflow:hidden;">
+                <div style="background:{color_barra}; width:{ancho_barra}%; height:100%;"></div>
+            </div>
         </div>
         """
 
     historial_texto = " -> ".join(historial_frases[-5:]) if historial_frases else "Sin historial aún"
+    datos_puntos_json = json.dumps(puntos_espejo if puntos_espejo else [])
 
     return f"""
+    <div id="datos-esqueleto-mp" data-puntos='{datos_puntos_json}' style="display:none;"></div>
     <div style="background:#0d1525; padding:18px; border-radius:16px; font-family:sans-serif;">
         <h3 style="color:white; text-align:center; margin-top:0;">¿Qué necesita comunicar?</h3>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:16px;">
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:14px;">
             {tarjetas_html}
         </div>
-        <div style="text-align:center; color:#bdc3c7; font-size:14px; margin-bottom:10px;">
+        <div style="text-align:center; color:#e2e8f0; font-size:14px; font-weight:bold; margin-bottom:10px;">
             {mensaje_estado}
         </div>
         <div style="background:#f5b041; color:#0d1525; font-size:28px; font-weight:bold;
                     text-align:center; padding:14px; border-radius:12px;">
             {ultima_frase}
         </div>
-        <div style="color:#7f8c8d; font-size:12px; text-align:center; margin-top:10px;">
+        <div style="color:#94a3b8; font-size:12px; text-align:center; margin-top:10px;">
             Últimas frases en pila: {historial_texto}
         </div>
     </div>
@@ -167,40 +182,36 @@ def registrar_seleccion(frase, origen, gesto="Manual", confianza=1.0, tamano_man
     })
 
 # ==============================================================================
-# 4. FUNCIÓN PRINCIPAL DE PROCESAMIENTO DE VIDEO (FLUJO GRADIO)
+# 4. PROCESAMIENTO EN TIEMPO REAL (SIN BLOQUEAR EL VIDEO DE LA CÁMARA)
 # ==============================================================================
 def procesar_fotograma(frame_rgb):
-    """Recibe cada fotograma RGB, dibuja los 21 puntos de la mano y actualiza el tablero."""
+    """Procesa cada fotograma de la única cámara y devuelve el estado + los 21 puntos."""
     global escala_calibrada, ultimo_tiempo_confirmacion, gesto_activo_visual
 
     if frame_rgb is None:
-        return imagen_inicial_visor(), generar_html_tablero(gesto_activo_visual, "Activa la cámara para iniciar")
+        return generar_html_tablero(gesto_resaltado=gesto_activo_visual)
 
-    # Evita que se acumulen fotogramas en cola si el servidor está ocupado
+    # Candado no bloqueante: evita acumulación de fotogramas y retrasos
     if not candado_frame.acquire(blocking=False):
-        return gr.skip(), gr.skip()
+        return gr.skip()
 
     try:
-        # Redimensionamos y volteamos horizontalmente (modo espejo)
+        # Redimensionamos y volteamos (modo espejo) para que coincida con el video en pantalla
         frame = cv2.resize(frame_rgb, (ANCHO_PROCESO, ALTO_PROCESO))
         frame = cv2.flip(frame, 1)
-        alto, ancho, _ = frame.shape
 
         imagen_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame)
         resultado = reconocedor.recognize(imagen_mp)
 
         mensaje = "Muestra tu mano frente a la cámara"
-        gesto_resaltado = gesto_activo_visual
+        gesto_cargando = None
+        porcentaje = 0
+        puntos_espejo = []
 
         if resultado.hand_landmarks:
             mano = resultado.hand_landmarks[0]
-            pixeles = [(int(p.x * ancho), int(p.y * alto)) for p in mano]
-
-            # Dibujamos el esqueleto de 21 puntos sobre la mano en tiempo real
-            for a, b in CONEXIONES_MANO:
-                cv2.line(frame, pixeles[a], pixeles[b], (0, 230, 140), 2)
-            for px, py in pixeles:
-                cv2.circle(frame, (px, py), 3, (255, 60, 60), -1)
+            # Guardamos los 21 puntos normalizados [x, y] para dibujarlos sobre la webcam
+            puntos_espejo = [[round(p.x, 4), round(p.y, 4)] for p in mano]
 
             tamano_mano = calcular_tamano_mano(mano)
 
@@ -217,7 +228,7 @@ def procesar_fotograma(frame_rgb):
 
                 if gesto in tablero_frases and confianza >= CONFIANZA_MINIMA:
                     cola_confirmacion.append(gesto)
-                    gesto_resaltado = gesto
+                    gesto_cargando = gesto
 
                     # Contamos cuántos fotogramas seguidos coinciden al final de la cola
                     seguidos = 0
@@ -230,17 +241,13 @@ def procesar_fotograma(frame_rgb):
                     porcentaje = int((seguidos / FRAMES_CONFIRMACION) * 100)
                     ahora = time.time()
 
-                    # Barra de progreso superior sobre el video
-                    ancho_barra = int((ancho - 20) * (porcentaje / 100))
-                    cv2.rectangle(frame, (10, 6), (ancho - 10, 18), (30, 41, 59), -1)
-                    cv2.rectangle(frame, (10, 6), (10 + ancho_barra, 18), (56, 189, 248), -1)
-
                     if seguidos == FRAMES_CONFIRMACION and (ahora - ultimo_tiempo_confirmacion) >= COOLDOWN_SEGUNDOS:
                         frase_elegida = tablero_frases[gesto]
                         registrar_seleccion(frase_elegida, "Gesto", gesto, confianza, tamano_mano)
                         ultimo_tiempo_confirmacion = ahora
                         gesto_activo_visual = gesto
                         cola_confirmacion.clear()
+                        porcentaje = 100
                         mensaje = f"¡Confirmado!: {frase_elegida} (Calibración: {escala_calibrada})"
                     else:
                         mensaje = f"Sosteniendo '{tablero_frases[gesto]}': {porcentaje}%"
@@ -250,7 +257,13 @@ def procesar_fotograma(frame_rgb):
         else:
             cola_confirmacion.clear()
 
-        return frame, generar_html_tablero(gesto_resaltado, mensaje)
+        return generar_html_tablero(
+            gesto_cargando=gesto_cargando,
+            progreso=porcentaje,
+            gesto_resaltado=gesto_activo_visual,
+            mensaje_estado=mensaje,
+            puntos_espejo=puntos_espejo
+        )
     finally:
         candado_frame.release()
 
@@ -263,7 +276,10 @@ def seleccionar_por_boton(clave_gesto):
     frase = tablero_frases[clave_gesto]
     gesto_activo_visual = clave_gesto
     registrar_seleccion(frase, "Botón táctil", clave_gesto, 1.0, 0.0)
-    return generar_html_tablero(gesto_activo_visual, f"Seleccionado por botón: {frase}")
+    return generar_html_tablero(
+        gesto_resaltado=gesto_activo_visual,
+        mensaje_estado=f"Seleccionado por botón: {frase}"
+    )
 
 def accion_deshacer():
     """Operación POP de la pila: elimina la última frase sin castigar al usuario."""
@@ -271,15 +287,15 @@ def accion_deshacer():
     if historial_frases:
         borrada = historial_frases.pop()
         gesto_activo_visual = None
-        return generar_html_tablero(None, f"Se deshizo '{borrada}'")
-    return generar_html_tablero(None, "El historial ya está vacío")
+        return generar_html_tablero(mensaje_estado=f"Se deshizo '{borrada}'")
+    return generar_html_tablero(mensaje_estado="El historial ya está vacío")
 
 def accion_recalibrar():
     """Reinicia la calibración para adaptar el sistema a una nueva persona o distancia."""
     global escala_calibrada
     escala_calibrada = None
     cola_confirmacion.clear()
-    return generar_html_tablero(None, "Calibración reiniciada. Muestra tu mano a la cámara.")
+    return generar_html_tablero(mensaje_estado="Calibración reiniciada. Muestra tu mano a la cámara.")
 
 def actualizar_frases_cuidador(f_agua, f_si, f_no, f_bano):
     """Actualiza el diccionario tablero_frases con los textos del cuidador."""
@@ -288,7 +304,7 @@ def actualizar_frases_cuidador(f_agua, f_si, f_no, f_bano):
     tablero_frases["Thumb_Down"] = f_no.strip() or "No"
     tablero_frases["Victory"] = f_bano.strip() or "Baño"
     return (
-        generar_html_tablero(gesto_activo_visual, "Frases del tablero actualizadas por el cuidador"),
+        generar_html_tablero(gesto_resaltado=gesto_activo_visual, mensaje_estado="Frases del tablero actualizadas"),
         f"1. {tablero_frases['Open_Palm']} (Mano abierta)",
         f"2. {tablero_frases['Thumb_Up']} (Pulgar arriba)",
         f"3. {tablero_frases['Thumb_Down']} (Pulgar abajo)",
@@ -308,26 +324,111 @@ def generar_reporte_datos():
     return df, ruta_json
 
 # ==============================================================================
-# 6. CONSTRUCCIÓN DE LA INTERFAZ WEB CON GRADIO
+# 6. SUPERPOSICIÓN DE LOS 21 PUNTOS DIRECTAMENTE SOBRE LA ÚNICA CÁMARA
+# ==============================================================================
+JS_SUPERPOSICION_MANO = """
+() => {
+    const CONEXIONES = [
+        [0,1],[1,2],[2,3],[3,4],
+        [0,5],[5,6],[6,7],[7,8],
+        [5,9],[9,10],[10,11],[11,12],
+        [9,13],[13,14],[14,15],[15,16],
+        [13,17],[17,18],[18,19],[19,20],
+        [0,17]
+    ];
+
+    function dibujarSobreWebcam() {
+        const contenedor = document.getElementById("camara-unica-mp");
+        if (!contenedor) {
+            requestAnimationFrame(dibujarSobreWebcam);
+            return;
+        }
+
+        const video = contenedor.querySelector("video");
+        let canvas = contenedor.querySelector("#canvas-esqueleto-mp");
+
+        if (video && video.videoWidth > 0) {
+            const padre = video.parentElement;
+            if (!canvas) {
+                padre.style.position = "relative";
+                canvas = document.createElement("canvas");
+                canvas.id = "canvas-esqueleto-mp";
+                canvas.style.position = "absolute";
+                canvas.style.pointerEvents = "none";
+                canvas.style.zIndex = "20";
+                padre.appendChild(canvas);
+            }
+
+            // Ajusta el canvas transparente exactamente al tamaño y posición del video
+            canvas.style.top = video.offsetTop + "px";
+            canvas.style.left = video.offsetLeft + "px";
+            canvas.style.width = video.clientWidth + "px";
+            canvas.style.height = video.clientHeight + "px";
+            if (canvas.width !== video.clientWidth || canvas.height !== video.clientHeight) {
+                canvas.width = video.clientWidth;
+                canvas.height = video.clientHeight;
+            }
+
+            const ctx = canvas.getContext("2d");
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Detecta si Gradio aplicó espejo CSS (scaleX(-1)) al elemento <video>
+            const transformacion = window.getComputedStyle(video).transform;
+            const esEspejoCSS = transformacion && transformacion.includes("-1");
+
+            const nodoDatos = document.getElementById("datos-esqueleto-mp");
+            if (nodoDatos) {
+                const puntos = JSON.parse(nodoDatos.getAttribute("data-puntos") || "[]");
+                if (puntos.length === 21) {
+                    const mapX = (nx) => (esEspejoCSS ? nx : (1 - nx)) * canvas.width;
+                    const mapY = (ny) => ny * canvas.height;
+
+                    // Líneas verdes del esqueleto
+                    ctx.strokeStyle = "#00e68c";
+                    ctx.lineWidth = 2.5;
+                    for (const [a, b] of CONEXIONES) {
+                        ctx.beginPath();
+                        ctx.moveTo(mapX(puntos[a][0]), mapY(puntos[a][1]));
+                        ctx.lineTo(mapX(puntos[b][0]), mapY(puntos[b][1]));
+                        ctx.stroke();
+                    }
+
+                    // 21 puntos rojos en las articulaciones
+                    ctx.fillStyle = "#ff3c3c";
+                    for (const [px, py] of puntos) {
+                        ctx.beginPath();
+                        ctx.arc(mapX(px), mapY(py), 4, 0, 2 * Math.PI);
+                        ctx.fill();
+                    }
+                }
+            }
+        } else if (canvas) {
+            const ctx = canvas.getContext("2d");
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+
+        requestAnimationFrame(dibujarSobreWebcam);
+    }
+
+    requestAnimationFrame(dibujarSobreWebcam);
+}
+"""
+
+# ==============================================================================
+# 7. CONSTRUCCIÓN DE LA INTERFAZ WEB CON GRADIO (UNA SOLA CÁMARA)
 # ==============================================================================
 with gr.Blocks(title="Tablero de Comunicación por Gestos - UTS") as demo:
     gr.Markdown("# Tablero de Comunicación por Gestos (Proyecto 9)")
-    gr.Markdown("Enciende la cámara y sostén un gesto frente a ella para confirmar la frase, o usa los botones táctiles.")
+    gr.Markdown("Haz clic en la cámara para iniciar y sostén un gesto frente a ella, o usa los botones táctiles.")
 
     with gr.Row():
         with gr.Column(scale=1):
-            # Entrada de cámara (captura) y salida separada (video procesado con los 21 puntos)
+            # ÚNICO cuadro de cámara: jamás se sobrescribe en outputs, por lo que nunca desaparece
             camara_entrada = gr.Image(
                 sources=["webcam"],
                 streaming=True,
-                label="1. Captura de cámara (Haz clic aquí para iniciar/detener)",
-                height=170
-            )
-            camara_salida = gr.Image(
-                value=imagen_inicial_visor(),
-                label="2. Video en vivo con esqueleto MediaPipe (21 puntos)",
-                format="jpeg",
-                interactive=False
+                label="Cámara del usuario",
+                elem_id="camara-unica-mp"
             )
             with gr.Row():
                 btn_deshacer = gr.Button("↩️ Deshacer última (Pop)")
@@ -356,12 +457,15 @@ with gr.Blocks(title="Tablero de Comunicación por Gestos - UTS") as demo:
         tabla_df = gr.Dataframe(label="Registro numérico de selecciones")
         archivo_json = gr.File(label="Descargar archivo JSON")
 
-    # Conexión de eventos en tiempo real: entrada -> procesamiento -> salida con 21 puntos
+    # Inicia el lienzo transparente que dibuja los 21 puntos sobre la única cámara
+    demo.load(fn=None, js=JS_SUPERPOSICION_MANO)
+
+    # Flujo en tiempo real: actualiza el tablero y las coordenadas de los 21 puntos sin tocar la cámara
     camara_entrada.stream(
         fn=procesar_fotograma,
         inputs=camara_entrada,
-        outputs=[camara_salida, tablero_visual],
-        stream_every=0.15
+        outputs=[tablero_visual],
+        stream_every=0.12
     )
 
     # Eventos de botones táctiles (segunda forma de control)
